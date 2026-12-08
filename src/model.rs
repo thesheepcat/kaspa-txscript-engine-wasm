@@ -57,7 +57,6 @@ pub struct SafeOutput {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SafeTransaction {
-    pub id: TransactionId,
     pub version: u16,
     pub inputs: Vec<SafeInput>,
     pub outputs: Vec<SafeOutput>,
@@ -74,7 +73,7 @@ fn num(v: &str, field: &str) -> Result<u64, String> {
 }
 
 impl SafeTransaction {
-    pub fn into_parts(self) -> Result<(TransactionId, Transaction, Vec<UtxoEntry>), String> {
+    pub fn into_parts(self) -> Result<(Transaction, Vec<UtxoEntry>), String> {
         let budget = ComputeCommit::version_expects_compute_budget_field(self.version);
         let (mut inputs, mut utxos) = (vec![], vec![]);
         for i in self.inputs {
@@ -122,6 +121,6 @@ impl SafeTransaction {
         if !self.storage_mass.is_empty() {
             tx.set_storage_mass(num(&self.storage_mass, "storageMass")?);
         }
-        Ok((self.id, tx, utxos))
+        Ok((tx, utxos))
     }
 }

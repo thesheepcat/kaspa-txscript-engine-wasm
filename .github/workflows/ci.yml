@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: ["**"] # not tags: the release job creates them
   pull_request:
 
 permissions:
@@ -15,6 +16,8 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04 # includes clang, which secp256k1-sys needs to target WebAssembly
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -38,21 +41,36 @@ jobs:
       - run: ./build.sh
       - run: node tests/node/smoke.mjs
 
-      - name: Package
-        if: startsWith(github.ref, 'refs/tags/v')
+      # A push to main whose Cargo.toml version has no tag yet becomes a release.
+      - name: Get release tag from Cargo.toml
+        id: version
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
-          zip="kaspa-txscript-engine-wasm-$GITHUB_REF_NAME.zip"
+          version="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version')"
+          tag="v$version"
+          existing="$(git ls-remote origin "refs/tags/$tag")"
+          if [ -n "$existing" ]; then
+            echo "$tag already exists, nothing to release" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Package
+        if: steps.version.outputs.tag != ''
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          zip="kaspa-txscript-engine-wasm-$TAG.zip"
           zip -r "$zip" pkg -x '*/.gitignore'
           sha256sum "$zip" > "$zip.sha256"
       - uses: actions/upload-artifact@v7
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: steps.version.outputs.tag != ''
         with:
           name: release
           path: kaspa-txscript-engine-wasm-*.zip*
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: needs.build.outputs.tag != ''
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -61,7 +79,9 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           name: release
-      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes kaspa-txscript-engine-wasm-*.zip*
+      - name: Create tag and release
+        run: gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --generate-notes kaspa-txscript-engine-wasm-*.zip*
         env:
+          TAG: ${{ needs.build.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

@@ -1,10 +1,10 @@
 # kaspa-txscript-engine-wasm
 
-Runs the official Kaspa script engine (`TxScriptEngine`) in JavaScript through WebAssembly, with no node and no network. Give it a signed transaction together with the UTXOs it spends, and it tells you whether Kaspa's script rules would accept the spend.
+WebAssembly bindings for `TxScriptEngine`, the official Kaspa script engine. It runs Kaspa scripts in JavaScript, with no node and no network.
 
-The official Kaspa WASM SDK can build and sign scripts but does not expose the engine. This package fills that gap and is meant to be used next to the SDK. It embeds the unmodified `kaspa-txscript` 2.2.0 crate and matches SDK v2.1.0.
+The official Kaspa WASM SDK can build and sign scripts but does not expose the engine. This package fills that gap and is meant to be used next to the SDK. It embeds the unmodified `kaspa-txscript` 2.2.0 crate and reads transactions from SDK v2.1.0. Every public method of the Rust `TxScriptEngine` is available, under the same name in camel case.
 
-**A valid result does not mean that the network will accept the transaction now.** Read [What is not checked](#what-is-not-checked) first.
+**The engine runs the script of one input. It does not validate a transaction.** If you rely on the result, read [Checking a whole transaction](#checking-a-whole-transaction).
 
 ## Usage
 
@@ -16,82 +16,99 @@ Copy these files from `pkg/web` into your app (see [Build](#build), or download 
 - `kaspa_txscript_engine_bg.wasm.d.ts`
 
 ```ts
-import initEngine, { validateTransaction } from './txscript-engine/kaspa_txscript_engine.js';
+import initEngine, { TxScriptEngine } from './txscript-engine/kaspa_txscript_engine.js';
 
 await initEngine();
 
-let valid = false;
+// tx: a signed Transaction from the official SDK. 109999n is the network's limit for sigOpCount 1, see below.
+const vm = TxScriptEngine.fromTransactionInputWithScriptUnitsLimit(tx.serializeToSafeJSON(), 0, 109999n);
 try {
-  const report = validateTransaction(tx.serializeToSafeJSON()); // tx: Transaction from the official SDK
-  valid = report.valid;
-  if (!valid) console.warn(report.error?.code, report.error?.message);
+  vm.execute(); // throws if the script fails
 } catch (e) {
-  console.error('engine failure', e); // treat any exception as "not valid"
+  console.warn(e.code, e.message); // for example "UnsatisfiedLockTime"
+} finally {
+  vm.free();
 }
 ```
 
 In Node.js, use `pkg/nodejs`. It needs no `init` call:
 
 ```js
-const { validateTransaction } = require('./pkg/nodejs/kaspa_txscript_engine.js');
+const { TxScriptEngine } = require('./pkg/nodejs/kaspa_txscript_engine.js');
 ```
 
 `initEngine()` loads the `.wasm` file that sits next to the `.js` file. That is the only request the package makes. In a page with a Content Security Policy, `script-src` must include `'wasm-unsafe-eval'`.
 
 ## API
 
+Scripts are hex strings or `Uint8Array`. Script units are `bigint`; arguments can also be a `number`. `safeJson` is the output of `Transaction.serializeToSafeJSON()`, which includes the UTXO of each input.
+
+| `TxScriptEngine` member | Purpose |
+|---|---|
+| `new TxScriptEngine(flags?)` | An engine without a script, for `executeOpcode` |
+| `fromTransactionInput(safeJson, inputIndex, flags?)` | Runs one input, **without a limit** |
+| `fromTransactionInputWithScriptUnitsLimit(safeJson, inputIndex, scriptUnitsLimit, flags?)` | Runs one input with a limit, as the network does |
+| `fromScript(script, flags?)` | Runs a script without a transaction. Signature checks and other opcodes that need a transaction fail |
+| `fromScriptWithScriptUnitsLimit(script, scriptUnitsLimit, flags?)` | The same with a limit |
+| `execute()` | Runs the whole script and throws if it fails. Success removes the final result from the stack |
+| `executeAndReturnStacks()` | Runs the whole script and returns the final stacks. It does **not** check that the result is true. The engine cannot be used afterwards, except to read the log |
+| `executeOpcode(opcode)` | Runs one opcode, together with the data it pushes: `"51"` or `"02abcd"` |
+| `stacks()` | `{ dstack, astack }` as hex, bottom first. The engine clears the alt stack at the end of each script |
+| `isExecuting()` | False inside a branch that does not run |
+| `usedSigOps()`, `usedScriptUnits()` | Cost so far |
+| `withOpcodeExecutionLogBuffer()` | Turns on the log. Call it before executing |
+| `opcodeExecutionLog()` | The log: one line per opcode, with both stacks as they were **before** it. Opcodes in branches that do not run are listed too |
+| `free()` | Releases the engine's memory |
+
+`flags` is `{ sigopScriptUnits }`, like `EngineFlags` in Rust. Leave it out to use the network's value.
+
 | Function | Result |
 |---|---|
-| `validateTransaction(safeJson)` | A `ValidationReport`. `safeJson` is the exact output of `Transaction.serializeToSafeJSON()` |
-| `disassembleScript(scriptHex)` | The script's opcodes as text. Throws on malformed input |
+| `disassembleScript(scriptHex)` | The script's opcodes as text (`script_to_str` in Rust). Throws on malformed input |
 | `engineVersion()` | Version of the embedded `kaspa-txscript` crate |
 | `bindingVersion()` | Version of this package |
 
-```ts
-interface ValidationReport {
-  valid: boolean;               // true only if error is null
-  transactionId: string | null; // recomputed from the contents
-  feeSompi: string | null;      // inputs minus outputs
-  inputs: { index: number; usedScriptUnits: string; allowedScriptUnits: string }[]; // stops at the first failure
-  error: { code: ValidationErrorCode; message: string; inputIndex: number | null } | null;
-}
-```
+### Errors
 
-64-bit integers are strings, because a JavaScript number cannot hold all of them. `message` is for logs, not for end users.
+The class throws an `Error` with a `code`:
+
+- The variant name of Rust's `TxScriptError`, such as `EvalFalse`, `VerifyError`, `UnsatisfiedLockTime` or `ExceededCommittedScriptUnits`.
+- `InvalidArgument`: an argument has the wrong type or value, or the JSON is not a valid SDK transaction.
+- `EngineConsumed`: the engine was already used up by `executeAndReturnStacks()`.
+
+If the engine itself panics, the call throws a `WebAssembly.RuntimeError` without a `code`. Treat any exception as a failed script.
+
+### Differences from Rust
+
+- The engine owns its data. Signature cache, reused hash values and covenant context are created for you.
+- The log buffer belongs to the engine and is read with `opcodeExecutionLog()`.
+- There is no `SeqCommitAccessor`, because it needs chain data. As in Rust without one, `OpChainblockSeqCommit` fails with `InvalidOpcode`, although the network may accept the script.
 
 The generated `.d.ts` also lists classes that come from the Kaspa crates, such as `Address` and `NetworkId`. They are not part of this API. Do not mix them with the SDK's classes of the same name: objects cannot be shared between two WASM modules.
 
-### Error codes
+## Checking a whole transaction
 
-| Code | Meaning |
-|---|---|
-| `INVALID_JSON` | Not JSON, or a field is missing, has the wrong type or is out of range for its type. Also invalid hex in `id`, `transactionId`, `subnetworkId`, `scriptPublicKey` or `covenantId` |
-| `INVALID_TRANSACTION` | Invalid hex in `signatureScript` or `payload`, or an invalid 64-bit number. No inputs or no outputs, the same UTXO spent twice, an output of 0, or amounts that overflow. An unknown transaction version, `sigOpCount`/`computeBudget` that do not fit the version, or inconsistent covenant data |
-| `TX_ID_MISMATCH` | The `id` field differs from the recomputed ID |
-| `SPEND_TOO_HIGH` | Outputs exceed inputs |
-| `BLOCKED_OPCODE` | A script contains `OpZkPrecompile` (`0xa6`) or `OpChainblockSeqCommit` (`0xd4`), even in a branch that would not run |
-| `SCRIPT_UNITS_EXCEEDED` | The script costs more than the input commits to |
-| `LOCK_TIME` | The script's lock time is not satisfied by the transaction |
-| `SCRIPT_FAILED` | Any other script failure: wrong secret, wrong signature, malformed script |
+A successful `execute()` only means that the script of that one input succeeded. To decide whether a transaction is valid, your app also has to:
 
-Invalid data is reported in `error`, never thrown. If the engine itself panics, the call throws a `WebAssembly.RuntimeError`. Treat any exception as "not valid".
+1. Run **every** input, each with its own engine.
+2. Use `fromTransactionInputWithScriptUnitsLimit` with the limit the network applies to that input:
+   - Transaction version 0: `sigOpCount * 100000 + 9999`
+   - Transaction version 1: `computeBudget * 10000 + 9999`
+3. Recompute the transaction ID with the SDK. The `id` in the JSON is ignored here.
+4. Check that there is at least one input and one output, that no output is 0, and that outputs do not exceed inputs. Add amounts with `BigInt`.
+5. Reject a UTXO that is spent twice, transaction versions above 1, and covenant outputs in version 0.
+6. Reject a UTXO whose `scriptPublicKey` version is not 0, unless you expect it. Kaspa accepts such a spend without running the script, so `execute()` succeeds with no signature at all.
 
-`BLOCKED_OPCODE` is a limit of this package. The network may accept such a script.
-
-## What is not checked
-
-`valid: true` means that the transaction ID matches its contents, outputs do not exceed inputs, and every input script succeeds within the compute limit the input commits to. It does **not** prove any of the following, so your app has to cover them:
+Even then, the following is not proven:
 
 | Not checked | Why |
 |---|---|
 | The UTXO exists, is unspent, and has the given amount and script | Needs a node. The UTXO data is taken from the JSON as it is |
-| A time-locked spend is already allowed | The engine compares the script's lock time with the transaction's `lockTime`, not with the current time. A refund can be `valid` days before the network accepts it |
+| A time-locked spend is already allowed | The engine compares the script's lock time with the transaction's `lockTime`, not with the current time. A refund can succeed here days before the network accepts it |
 | The fee is high enough | Mempool policy |
 | `storageMass` is correct | Not a script rule |
 | Relative lock times (`sequence`) and coinbase maturity | Need the current DAA score |
 | Other transaction rules, such as size and count limits, the maximum coin supply, `gas` and `subnetworkId` | Not script rules |
-
-If a UTXO's `scriptPublicKey` has an unknown version (anything but 0), Kaspa accepts the spend without running the script. So does this package: the result can be `valid` with no signature at all. Check the version if you handle UTXOs you did not create.
 
 ## Build
 
@@ -110,18 +127,20 @@ node tests/node/smoke.mjs   # tests pkg/nodejs
 
 The first build needs the network to download crates and `wasm-pack`'s tools.
 
-To publish a release, push a tag such as `v0.1.0`. CI attaches a zip of `pkg/` and its SHA-256 checksum to a GitHub release.
+To publish a release, change `version` in `Cargo.toml`, run `cargo test` to update `Cargo.lock`, and push both files to `main`. If that version has no tag yet, CI creates the tag (`v` plus the version) and a GitHub release with a zip of `pkg/` and its SHA-256 checksum. Do not create the tag yourself: CI would then skip the release.
 
 ## Updating the engine
 
 A Kaspa hard fork can change script rules, and an outdated engine could then give wrong answers. For each RustyKaspa release:
 
-1. Compare the changes in `crypto/txscript` and `consensus/core`.
+1. Compare the changes in `crypto/txscript` and `consensus/core`, including the public methods of `TxScriptEngine`.
 2. Update the pinned versions in `Cargo.toml` and `engineVersion()` in `src/lib.rs`.
-3. In RustyKaspa's `consensus/src/processes/transaction_validator`, check the limit logic against `check_scripts` in `tx_validation_in_utxo_context.rs`, and `check_consensus_form` in `src/validate.rs` against `tx_validation_in_isolation.rs`.
-4. Recreate the fixtures with the matching SDK and run all tests. `tests/node/make-fixtures.mjs` creates two of them; the others come from the appendix of the [specification](kaspa-txscript-engine-wasm.SPEC.md).
+3. Check the steps in [Checking a whole transaction](#checking-a-whole-transaction) against RustyKaspa's `consensus/src/processes/transaction_validator`.
+4. Recreate the fixtures with the matching SDK and run all tests. `tests/node/make-fixtures.mjs` creates two of them.
 
 Do not use the Git tag `v2.1.0` of RustyKaspa as a dependency. It pins a yanked crate, so a new project cannot resolve it.
+
+The [specification](kaspa-txscript-engine-wasm.SPEC.md) describes version 0.1.0, which had a `validateTransaction` function instead of the `TxScriptEngine` class.
 
 ## License
 

@@ -1784,7 +1784,7 @@ dependencies = [
 
 [[package]]
 name = "kaspa-txscript-engine-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hex",
  "js-sys",
@@ -1792,6 +1792,7 @@ dependencies = [
  "kaspa-hashes",
  "kaspa-txscript",
  "kaspa-txscript-errors",
+ "self_cell",
  "serde",
  "serde_json",
  "wasm-bindgen",
@@ -2741,6 +2742,12 @@ checksum = "d4387882333d3aa8cb20530a17c69a3752e97837832f34f6dccc760e715001d9"
 dependencies = [
  "cc",
 ]
+
+[[package]]
+name = "self_cell"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813"
 
 [[package]]
 name = "semver"
