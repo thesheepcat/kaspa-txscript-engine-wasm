@@ -97,7 +97,7 @@ If a UTXO's `scriptPublicKey` has an unknown version (anything but 0), Kaspa acc
 
 You need:
 
-- Rust 1.95 or newer, with the `wasm32-unknown-unknown` target
+- Rust 1.95 or newer, with the WebAssembly target: `rustup target add wasm32-unknown-unknown`
 - `wasm-pack` 0.13.0 or newer
 - `clang`
 - Node.js 22, for the smoke test
