@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  WASM_PACK_VERSION: "0.13.0"
+  WASM_PACK_SHA256: 1da923cf0ebbbe335bf60795e192b34d6de9076703391e76c9df6fbcf0737d18
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04 # includes clang, which secp256k1-sys needs to target WebAssembly
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown
+          rustup default "$RUST_VERSION"
+      - name: Install wasm-pack
+        run: |
+          name="wasm-pack-v$WASM_PACK_VERSION-x86_64-unknown-linux-musl"
+          curl -sSfL -o "$RUNNER_TEMP/wasm-pack.tar.gz" "https://github.com/wasm-bindgen/wasm-pack/releases/download/v$WASM_PACK_VERSION/$name.tar.gz"
+          echo "$WASM_PACK_SHA256  $RUNNER_TEMP/wasm-pack.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/wasm-pack.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: ./build.sh
+      - run: node tests/node/smoke.mjs
+
+      - name: Package
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          zip="kaspa-txscript-engine-wasm-$GITHUB_REF_NAME.zip"
+          zip -r "$zip" pkg -x '*/.gitignore'
+          sha256sum "$zip" > "$zip.sha256"
+      - uses: actions/upload-artifact@v7
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: release
+          path: kaspa-txscript-engine-wasm-*.zip*
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: release
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes kaspa-txscript-engine-wasm-*.zip*
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
